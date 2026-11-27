@@ -9,7 +9,12 @@
 #include "CameraDevice.h"
 #include "convert.h"
 
+#include <CameraMetadata.h>
+#include <cutils/properties.h>
 #include <cutils/trace.h>
+
+#include <type_traits>
+#include <vector>
 
 namespace android {
 namespace hardware {
@@ -44,6 +49,63 @@ CameraDevice::CameraDevice(
 
 CameraDevice::~CameraDevice() {}
 
+namespace {
+
+using HelperMetadata = ::android::hardware::camera::common::helper::CameraMetadata;
+
+// Drop every 4-element (format, width, height, x) tuple whose format matches.
+template <typename T>
+void removeFormat(HelperMetadata& meta, uint32_t tag, int32_t format) {
+    camera_metadata_entry entry = meta.find(tag);
+    if (entry.count == 0 || entry.count % 4 != 0) {
+        return;
+    }
+    const T* data;
+    if constexpr (std::is_same_v<T, int32_t>) {
+        data = entry.data.i32;
+    } else {
+        data = entry.data.i64;
+    }
+    std::vector<T> kept;
+    kept.reserve(entry.count);
+    for (size_t i = 0; i < entry.count; i += 4) {
+        if (data[i] != format) {
+            kept.insert(kept.end(), data + i, data + i + 4);
+        }
+    }
+    if (kept.size() != entry.count) {
+        meta.update(tag, kept.data(), kept.size());
+    }
+}
+
+// Some HAL3 modules advertise RAW10 but reject it at configure_streams (sdm845 CHI
+// Google photo usecase), while RAW16 at the same sizes works. Hiding RAW10 makes
+// RAW10-preferring clients (GCam ports) fall back to RAW16. Opt-in per device.
+void convertCharacteristicsToAidl(const camera_metadata_t* src, CameraMetadata* dest) {
+    if (!property_get_bool("persist.vendor.camera.hide_raw10", false)) {
+        convertToAidl(src, dest);
+        return;
+    }
+    HelperMetadata meta(clone_camera_metadata(src));
+    removeFormat<int32_t>(meta, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS,
+                          HAL_PIXEL_FORMAT_RAW10);
+    removeFormat<int64_t>(meta, ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                          HAL_PIXEL_FORMAT_RAW10);
+    removeFormat<int64_t>(meta, ANDROID_SCALER_AVAILABLE_STALL_DURATIONS,
+                          HAL_PIXEL_FORMAT_RAW10);
+    removeFormat<int32_t>(meta, ANDROID_SCALER_AVAILABLE_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION,
+                          HAL_PIXEL_FORMAT_RAW10);
+    removeFormat<int64_t>(meta, ANDROID_SCALER_AVAILABLE_MIN_FRAME_DURATIONS_MAXIMUM_RESOLUTION,
+                          HAL_PIXEL_FORMAT_RAW10);
+    removeFormat<int64_t>(meta, ANDROID_SCALER_AVAILABLE_STALL_DURATIONS_MAXIMUM_RESOLUTION,
+                          HAL_PIXEL_FORMAT_RAW10);
+    camera_metadata_t* filtered = meta.release();
+    convertToAidl(filtered, dest);
+    free_camera_metadata(filtered);
+}
+
+}  // namespace
+
 Status CameraDevice::initStatus() const {
     Mutex::Autolock _l(mLock);
     Status status = Status::OK;
@@ -66,7 +128,7 @@ ndk::ScopedAStatus CameraDevice::getCameraCharacteristics(CameraMetadata* _aidl_
         struct camera_info info;
         int ret = mModule->getCameraInfo(mCameraIdInt, &info);
         if (ret == OK) {
-            convertToAidl(info.static_camera_characteristics, _aidl_return);
+            convertCharacteristicsToAidl(info.static_camera_characteristics, _aidl_return);
         } else {
             ALOGE("%s: get camera info failed!", __FUNCTION__);
             status = Status::INTERNAL_ERROR;
@@ -101,7 +163,7 @@ ndk::ScopedAStatus CameraDevice::getPhysicalCameraCharacteristics(
                 camera_metadata_t* physicalInfo = nullptr;
                 int ret = mModule->getPhysicalCameraInfo((int)id, &physicalInfo);
                 if (ret == OK) {
-                    convertToAidl(physicalInfo, _aidl_return);
+                    convertCharacteristicsToAidl(physicalInfo, _aidl_return);
                 } else if (ret == -EINVAL) {
                     ALOGE("%s: %s is not a valid physical camera Id outside of getCameraIdList()",
                           __FUNCTION__, physicalCameraId.c_str());
