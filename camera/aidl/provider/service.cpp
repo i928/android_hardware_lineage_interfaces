@@ -22,7 +22,9 @@
 #include <android-base/logging.h>
 #include <android/binder_manager.h>
 #include <android/binder_process.h>
+#include <cutils/properties.h>
 #include <log/log.h>
+#include <malloc.h>
 
 using ::android::hardware::camera::provider::implementation::CameraProvider;
 
@@ -33,6 +35,16 @@ const int HWBINDER_THREAD_COUNT = 6;
 
 int main() {
     ALOGI("CameraProvider: Lineage service is starting.");
+
+    // Zero-initialising every heap allocation costs the camera HAL noticeable latency
+    // (b/166675194). Same opt-in as the HIDL 2.4 provider service; the old property
+    // name is still honoured so existing device configs keep working.
+    if (property_get_bool("ro.vendor.camera.provider.disable_mem_init",
+                          property_get_bool("ro.vendor.camera.provider24.disable_mem_init", false))) {
+        if (mallopt(M_BIONIC_ZERO_INIT, 0) == 0) {
+            ALOGE("Disabling heap initialization failed.");
+        }
+    }
 
     ABinderProcess_setThreadPoolMaxThreadCount(HWBINDER_THREAD_COUNT);
 
