@@ -378,6 +378,23 @@ class CameraDeviceSession : public BnCameraDeviceSession, protected camera3_call
      */
     static callbacks_process_capture_result_t sProcessCaptureResult;
     static callbacks_notify_t sNotify;
+
+    // HAL buffer management (ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_HIDL_DEVICE_3_5):
+    // the HAL asks the framework for output buffers instead of getting them in each request.
+    static camera3_buffer_request_status_t sRequestStreamBuffers(
+            const struct camera3_callback_ops* cb, uint32_t num_buffer_reqs,
+            const camera3_buffer_request_t* buffer_reqs, uint32_t* num_returned_buf_reqs,
+            camera3_stream_buffer_ret_t* returned_buf_reqs);
+    static void sReturnStreamBuffers(const struct camera3_callback_ops* cb, uint32_t num_buffers,
+                                     const camera3_stream_buffer_t* const* buffers);
+    camera3_buffer_request_status_t requestStreamBuffers(
+            uint32_t num_buffer_reqs, const camera3_buffer_request_t* buffer_reqs,
+            uint32_t* num_returned_buf_reqs, camera3_stream_buffer_ret_t* returned_buf_reqs);
+    void returnStreamBuffers(uint32_t num_buffers, const camera3_stream_buffer_t* const* buffers);
+    void pushBufferId(const buffer_handle_t& buf, uint64_t bufferId, int streamId);
+    Camera3Stream* getStreamPointer(int32_t streamId);
+    const std::shared_ptr<ICameraDeviceCallback> mCallback;
+    bool mSupportBufMgr = false;
 };
 
 }  // namespace implementation
