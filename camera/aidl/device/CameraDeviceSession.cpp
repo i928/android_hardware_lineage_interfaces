@@ -291,6 +291,19 @@ void CameraDeviceSession::overrideResultForPrecaptureCancelLocked(
     }
 }
 
+namespace {
+// An AIDL NativeHandle with no fds and no ints is the "no buffer" handle
+// (sent with bufferId BUFFER_ID_NO_BUFFER or for an already-cached bufferId).
+// makeFromAidl() turns it into a non-null, empty native_handle, so map it
+// back to nullptr like the HIDL hidl_handle did.
+buffer_handle_t bufferFromAidl(const aidl::android::hardware::common::NativeHandle& handle) {
+    if (handle.fds.empty() && handle.ints.empty()) {
+        return nullptr;
+    }
+    return ::android::makeFromAidl(handle);
+}
+}  // namespace
+
 Status CameraDeviceSession::importBuffer(int32_t streamId, uint64_t bufId, buffer_handle_t buf,
                                          /*out*/ buffer_handle_t** outBufPtr, bool allowEmptyBuf) {
     if (buf == nullptr && bufId == BUFFER_ID_NO_BUFFER) {
@@ -342,13 +355,13 @@ Status CameraDeviceSession::importRequestImpl(const CaptureRequest& request,
     std::vector<int32_t> streamIds(numBufs);
 
     for (size_t i = 0; i < numOutputBufs; i++) {
-        allBufs[i] = ::android::makeFromAidl(request.outputBuffers[i].buffer);
+        allBufs[i] = bufferFromAidl(request.outputBuffers[i].buffer);
         allBufIds[i] = request.outputBuffers[i].bufferId;
         allBufPtrs[i] = &allBufs[i];
         streamIds[i] = request.outputBuffers[i].streamId;
     }
     if (hasInputBuf) {
-        allBufs[numOutputBufs] = ::android::makeFromAidl(request.inputBuffer.buffer);
+        allBufs[numOutputBufs] = bufferFromAidl(request.inputBuffer.buffer);
         allBufIds[numOutputBufs] = request.inputBuffer.bufferId;
         allBufPtrs[numOutputBufs] = &allBufs[numOutputBufs];
         streamIds[numOutputBufs] = request.inputBuffer.streamId;
