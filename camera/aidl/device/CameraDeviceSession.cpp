@@ -55,8 +55,21 @@ CameraDeviceSession::CameraDeviceSession(camera3_device_t* device,
       mIsAELockAvailable(false),
       mDerivePostRawSensKey(false),
       mNumPartialResults(1),
-      mResultBatcher(callback) {
+      mResultBatcher(callback),
+      mCallback(callback) {
     mDeviceInfo = deviceInfo;
+    camera_metadata_entry bufMgrVersion =
+            mDeviceInfo.find(ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION);
+    if (bufMgrVersion.count > 0) {
+        // cameraserver (AidlCamera3Device) uses the HAL buffer manager for this value too,
+        // so it then sends requests without buffers and expects requestStreamBuffers calls.
+        mSupportBufMgr = (bufMgrVersion.data.u8[0] ==
+                          ANDROID_INFO_SUPPORTED_BUFFER_MANAGEMENT_VERSION_HIDL_DEVICE_3_5);
+        if (mSupportBufMgr) {
+            request_stream_buffers = sRequestStreamBuffers;
+            return_stream_buffers = sReturnStreamBuffers;
+        }
+    }
     camera_metadata_entry partialResultsCount =
             mDeviceInfo.find(ANDROID_REQUEST_PARTIAL_RESULT_COUNT);
     if (partialResultsCount.count > 0) {
@@ -1398,6 +1411,193 @@ ndk::ScopedAStatus CameraDeviceSession::close() {
         mClosed = true;
     }
     return fromStatus(Status::OK);
+}
+
+void CameraDeviceSession::pushBufferId(const buffer_handle_t& buf, uint64_t bufferId,
+                                       int streamId) {
+    std::lock_guard<std::mutex> lock(mBufferIdMapLock);
+    // emplace returns the existing entry if there is one.
+    auto pair = mBufferIdMaps.emplace(streamId, BufferIdMap{});
+    pair.first->second[buf] = bufferId;
+}
+
+Camera3Stream* CameraDeviceSession::getStreamPointer(int32_t streamId) {
+    Mutex::Autolock _l(mInflightLock);
+    if (mStreamMap.count(streamId) == 0) {
+        ALOGE("%s: unknown streamId %d", __FUNCTION__, streamId);
+        return nullptr;
+    }
+    return &mStreamMap[streamId];
+}
+
+camera3_buffer_request_status_t CameraDeviceSession::requestStreamBuffers(
+        uint32_t num_buffer_reqs, const camera3_buffer_request_t* buffer_reqs,
+        /*out*/ uint32_t* num_returned_buf_reqs,
+        /*out*/ camera3_stream_buffer_ret_t* returned_buf_reqs) {
+    using ::aidl::android::hardware::camera::device::BufferRequest;
+    using ::aidl::android::hardware::camera::device::BufferRequestStatus;
+    using ::aidl::android::hardware::camera::device::StreamBufferRequestError;
+    using ::aidl::android::hardware::camera::device::StreamBufferRet;
+    using ::aidl::android::hardware::camera::device::StreamBuffersVal;
+
+    *num_returned_buf_reqs = 0;
+    std::vector<BufferRequest> bufReqs(num_buffer_reqs);
+    for (size_t i = 0; i < num_buffer_reqs; i++) {
+        bufReqs[i].streamId = static_cast<Camera3Stream*>(buffer_reqs[i].stream)->mId;
+        bufReqs[i].numBuffersRequested = buffer_reqs[i].num_buffers_requested;
+    }
+
+    std::vector<StreamBufferRet> bufRets;
+    BufferRequestStatus status = BufferRequestStatus::FAILED_UNKNOWN;
+    auto ret = mCallback->requestStreamBuffers(bufReqs, &bufRets, &status);
+    if (!ret.isOk()) {
+        ALOGE("%s: Transaction error: %s", __FUNCTION__, ret.getDescription().c_str());
+        return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
+    }
+
+    switch (status) {
+        case BufferRequestStatus::FAILED_CONFIGURING:
+            return CAMERA3_BUF_REQ_FAILED_CONFIGURING;
+        case BufferRequestStatus::FAILED_ILLEGAL_ARGUMENTS:
+            return CAMERA3_BUF_REQ_FAILED_ILLEGAL_ARGUMENTS;
+        case BufferRequestStatus::OK:
+        case BufferRequestStatus::FAILED_PARTIAL:
+        case BufferRequestStatus::FAILED_UNKNOWN:
+            break;
+        default:
+            ALOGE("%s: unknown buffer request error code %d", __FUNCTION__, (int)status);
+            return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
+    }
+
+    if (bufRets.size() != num_buffer_reqs) {
+        ALOGE("%s: expect %u buffer requests returned, only got %zu", __FUNCTION__,
+              num_buffer_reqs, bufRets.size());
+        return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
+    }
+
+    *num_returned_buf_reqs = num_buffer_reqs;
+    for (size_t i = 0; i < num_buffer_reqs; i++) {
+        Camera3Stream* stream = getStreamPointer(bufRets[i].streamId);
+        if (stream == nullptr) {
+            return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
+        }
+        returned_buf_reqs[i].stream = stream;
+    }
+
+    // Failed streams
+    for (size_t i = 0; i < num_buffer_reqs; i++) {
+        if (bufRets[i].val.getTag() != StreamBuffersVal::error) {
+            continue;
+        }
+        returned_buf_reqs[i].num_output_buffers = 0;
+        switch (bufRets[i].val.get<StreamBuffersVal::error>()) {
+            case StreamBufferRequestError::NO_BUFFER_AVAILABLE:
+                returned_buf_reqs[i].status = CAMERA3_PS_BUF_REQ_NO_BUFFER_AVAILABLE;
+                break;
+            case StreamBufferRequestError::MAX_BUFFER_EXCEEDED:
+                returned_buf_reqs[i].status = CAMERA3_PS_BUF_REQ_MAX_BUFFER_EXCEEDED;
+                break;
+            case StreamBufferRequestError::STREAM_DISCONNECTED:
+                returned_buf_reqs[i].status = CAMERA3_PS_BUF_REQ_STREAM_DISCONNECTED;
+                break;
+            case StreamBufferRequestError::UNKNOWN_ERROR:
+                returned_buf_reqs[i].status = CAMERA3_PS_BUF_REQ_UNKNOWN_ERROR;
+                break;
+            default:
+                ALOGE("%s: unknown StreamBufferRequestError %d", __FUNCTION__,
+                      (int)bufRets[i].val.get<StreamBuffersVal::error>());
+                return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
+        }
+    }
+
+    if (status == BufferRequestStatus::FAILED_UNKNOWN) {
+        return CAMERA3_BUF_REQ_FAILED_UNKNOWN;
+    }
+
+    // Only OK and FAILED_PARTIAL reach here
+    for (size_t i = 0; i < num_buffer_reqs; i++) {
+        if (bufRets[i].val.getTag() != StreamBuffersVal::buffers) {
+            continue;
+        }
+        int streamId = bufRets[i].streamId;
+        const std::vector<StreamBuffer>& bufs = bufRets[i].val.get<StreamBuffersVal::buffers>();
+        camera3_stream_buffer_t* outBufs = returned_buf_reqs[i].output_buffers;
+        returned_buf_reqs[i].num_output_buffers = bufs.size();
+        for (size_t b = 0; b < bufs.size(); b++) {
+            const StreamBuffer& sb = bufs[b];
+            camera3_stream_buffer_t& outBuf = outBufs[b];
+            // makeFromAidl only wraps the fds; importBuffer clones the handle it keeps.
+            native_handle_t* nh = ::android::makeFromAidl(sb.buffer);
+            Status s = importBuffer(streamId, sb.bufferId, nh, /*out*/ &(outBuf.buffer),
+                                    /*allowEmptyBuf*/ false);
+            native_handle_delete(nh);
+            // Buffer import should never fail - restart HAL since something is very wrong.
+            LOG_ALWAYS_FATAL_IF(s != Status::OK, "%s: import stream %d bufferId %" PRIu64 " failed!",
+                                __FUNCTION__, streamId, sb.bufferId);
+            pushBufferId(*(outBuf.buffer), sb.bufferId, streamId);
+
+            native_handle_t* fh = ::android::makeFromAidl(sb.acquireFence);
+            bool succ = sHandleImporter.importFence(fh, outBuf.acquire_fence);
+            native_handle_delete(fh);
+            LOG_ALWAYS_FATAL_IF(!succ, "%s: stream %d bufferId %" PRIu64 " acquire fence is invalid",
+                                __FUNCTION__, streamId, sb.bufferId);
+            outBuf.stream = returned_buf_reqs[i].stream;
+            outBuf.status = CAMERA3_BUFFER_STATUS_OK;
+            outBuf.release_fence = -1;
+        }
+        returned_buf_reqs[i].status = CAMERA3_PS_BUF_REQ_OK;
+    }
+
+    return (status == BufferRequestStatus::OK) ? CAMERA3_BUF_REQ_OK
+                                               : CAMERA3_BUF_REQ_FAILED_PARTIAL;
+}
+
+void CameraDeviceSession::returnStreamBuffers(uint32_t num_buffers,
+                                              const camera3_stream_buffer_t* const* buffers) {
+    using ::aidl::android::hardware::camera::device::BufferStatus;
+    std::vector<StreamBuffer> bufs(num_buffers);
+    for (size_t i = 0; i < num_buffers; i++) {
+        bufs[i].streamId = static_cast<Camera3Stream*>(buffers[i]->stream)->mId;
+        // empty buffer handle: camera service uses bufferId
+        bufs[i].bufferId = popBufferId(*(buffers[i]->buffer), bufs[i].streamId);
+        if (bufs[i].bufferId == BUFFER_ID_NO_BUFFER) {
+            ALOGE("%s: unknown buffer is returned to stream %d", __FUNCTION__, bufs[i].streamId);
+        }
+        // ERROR since the buffer is not for the application to consume
+        bufs[i].status = BufferStatus::ERROR;
+        // skip the acquire fence, camera service has no use for it
+        if (buffers[i]->release_fence != -1) {
+            bufs[i].releaseFence.fds.emplace_back(buffers[i]->release_fence);
+        }
+    }
+    auto ret = mCallback->returnStreamBuffers(bufs);
+    if (!ret.isOk()) {
+        ALOGE("%s: Transaction error: %s", __FUNCTION__, ret.getDescription().c_str());
+    }
+}
+
+camera3_buffer_request_status_t CameraDeviceSession::sRequestStreamBuffers(
+        const struct camera3_callback_ops* cb, uint32_t num_buffer_reqs,
+        const camera3_buffer_request_t* buffer_reqs, /*out*/ uint32_t* num_returned_buf_reqs,
+        /*out*/ camera3_stream_buffer_ret_t* returned_buf_reqs) {
+    CameraDeviceSession* d =
+            const_cast<CameraDeviceSession*>(static_cast<const CameraDeviceSession*>(cb));
+    if (num_buffer_reqs == 0 || buffer_reqs == nullptr || num_returned_buf_reqs == nullptr ||
+        returned_buf_reqs == nullptr) {
+        ALOGE("%s: bad argument: numBufReq %u, bufReqs %p, numRetBufReq %p, retBufReqs %p",
+              __FUNCTION__, num_buffer_reqs, buffer_reqs, num_returned_buf_reqs, returned_buf_reqs);
+        return CAMERA3_BUF_REQ_FAILED_ILLEGAL_ARGUMENTS;
+    }
+    return d->requestStreamBuffers(num_buffer_reqs, buffer_reqs, num_returned_buf_reqs,
+                                   returned_buf_reqs);
+}
+
+void CameraDeviceSession::sReturnStreamBuffers(const struct camera3_callback_ops* cb,
+                                               uint32_t num_buffers,
+                                               const camera3_stream_buffer_t* const* buffers) {
+    CameraDeviceSession* d =
+            const_cast<CameraDeviceSession*>(static_cast<const CameraDeviceSession*>(cb));
+    d->returnStreamBuffers(num_buffers, buffers);
 }
 
 uint64_t CameraDeviceSession::popBufferId(const buffer_handle_t& buf, int streamId) {
