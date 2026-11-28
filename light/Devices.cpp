@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <algorithm>
 #include <Devices.h>
 
 #define LOG_TAG "Devices"
@@ -62,6 +63,20 @@ static std::vector<BacklightDevice> getBacklightDevices() {
                 devices.push_back(backlight);
             }
         }
+    }
+#endif
+
+#ifdef PREFER_PANEL_BACKLIGHT
+    // Some devices expose a PMIC WLED ("backlight") next to the DSI panel's own
+    // backlight ("panel0-backlight"); on OLED panels the WLED drives nothing.
+    // When a panel backlight exists, drive only that one.
+    if (std::any_of(devices.begin(), devices.end(),
+                    [](const auto& d) { return d.getName().rfind("panel", 0) == 0; })) {
+        std::erase_if(devices, [](const auto& d) {
+            if (d.getName().rfind("panel", 0) == 0) return false;
+            LOG(INFO) << "Ignoring non-panel backlight device: " << d.getName();
+            return true;
+        });
     }
 #endif
 
